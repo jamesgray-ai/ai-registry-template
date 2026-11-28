@@ -340,6 +340,20 @@ function findRegistry(frameworkDir, opts) {
   return null;
 }
 
+// A node's domain state (OKF v0.3 §5.4): `state`, or, on a registry written
+// before 11.1.0, a domain value left in `status` (never a lifecycle value:
+// draft | stable | deprecated). Same rule as registry-lib.js stateOf(); this
+// script stays self-contained. The output keeps the key `status`, because
+// `state` there is the routing state.
+const LIFECYCLE_STATUS = ['draft', 'stable', 'deprecated'];
+function stateOf(fm) {
+  const has = (v) => v !== undefined && v !== null && String(v) !== '';
+  if (!fm) return null;
+  if (has(fm.state)) return String(fm.state);
+  if (has(fm.status) && !LIFECYCLE_STATUS.includes(String(fm.status))) return String(fm.status);
+  return null;
+}
+
 function readNode(registryDir, slug) {
   const p = path.join(registryDir, 'workflows', `${slug}.md`);
   const doc = readDoc(p);
@@ -352,7 +366,7 @@ function readNode(registryDir, slug) {
   };
   return {
     path: p,
-    status: fm.status == null ? null : String(fm.status),
+    status: stateOf(fm),
     big_change: fm.big_change == null || fm.big_change === '' ? null : String(fm.big_change),
     links_skills_or_agents: linked('Skills') || linked('Agents'),
   };
@@ -370,7 +384,9 @@ function nodeForFolder(registryDir, slug) {
   const dir = path.join(registryDir, 'workflows');
   if (!isDir(dir)) return null;
   const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const linkInto = new RegExp(`\\]\\((?:\\.\\/)?(?:framework\\/)?${esc}\\/[^)]*\\)`);
+  // Any form that reaches the folder: file-relative (../../framework/<slug>/, or
+  // ../../<slug>/ with registry/ inside the framework folder) or the 0.2 form.
+  const linkInto = new RegExp(`\\]\\((?:\\.\\.\\/)*(?:\\.\\/)?(?:framework\\/)?${esc}\\/[^)]*\\)`);
   const found = [];
   for (const d of listDir(dir)) {
     if (!d.isFile() || !d.name.endsWith('.md') || d.name === 'index.md') continue;
@@ -674,6 +690,7 @@ function workflowState(folder, opts = {}) {
     facts.last_round_plan_revision = num(results.plan_revision);
     facts.go_live = results.go_live || null;
     if (results.direct_edit) facts.direct_edit = results.direct_edit;
+    facts.scorecard = lastScorecard(folder, f.results);
   }
   facts.record_plan_revision = record ? num(record.plan_revision) : null;
   facts.last_close_after_round = lastClose;
@@ -701,9 +718,13 @@ function workflowState(folder, opts = {}) {
     if (builtAndSaved && t.rev !== null && (!builtRevs.length || t.rev > Math.min(...builtRevs))) behind.push(t.id);
   }
   facts.tasks_not_built_and_saved = notBuilt;
+  // Pass 3 final review I3: a part saved before its fresh-chat run failed (`Failed check`, `Saved: yes`) is
+  // never built, so Test refuses it and Build is next; named so the stop and the next entry can find it
+  const savedFailed = [...new Set(rows.filter((r) => /^failed check\b/i.test(r.status) && r.saved === 'yes').map((r) => r.task))];
+  if (savedFailed.length) facts.saved_failed_check = savedFailed;
   facts.tasks_above_built_rev = behind;
   const fixMode = results && results.readiness === 'not-ready' && buildIssues > 0 && !closeAfterLastRound;
-  if (notBuilt.length) return done(6, `not built and saved: ${notBuilt.join(', ')}`, { fix_mode: !!fixMode });
+  if (notBuilt.length) return done(6, `not built and saved: ${notBuilt.join(', ')}${savedFailed.length ? ` (saved but failed its check: ${savedFailed.join(', ')})` : ''}`, { fix_mode: !!fixMode });
   if (behind.length) return done(6, `a task's rev is above its built rev: ${behind.join(', ')}`, { fix_mode: !!fixMode });
   if (!waiting.size && (facts.record_plan_revision === null || facts.record_plan_revision !== planRevision)) {
     return done(6, facts.record_plan_revision === null
@@ -740,6 +761,51 @@ function workflowState(folder, opts = {}) {
   const err = new Unreadable('no state matched: the files are in a combination the routing rule does not cover');
   err.partial = done(null, 'no state matched');
   throw err;
+}
+
+// The scorecard's headline, worked out from `results:` (Test's results template, section 4), never stored:
+// every line graded met or not-met across every input, carried ones included; not-run left out; with two
+// runs, a line counts once and is met only when both met it. Null when no input has a graded line.
+function scorecardOf(results) {
+  if (!results || typeof results !== 'object') return null;
+  let met = 0; let total = 0; let inputs = 0; let carried = 0;
+  for (const r of Object.values(results)) {
+    if (!r || typeof r !== 'object') continue;
+    const runs = Object.keys(r).filter((k) => /^run\d+$/.test(k)).map((k) => r[k] || {});
+    if (!runs.length) continue;
+    inputs += 1;
+    if (r.carried) carried += 1;
+    const lines = new Set(runs.flatMap((run) => Object.keys(run)));
+    for (const line of lines) {
+      const vals = runs.map((run) => run[line]).filter((v) => v === 'met' || v === 'not-met');
+      if (!vals.length) continue;
+      total += 1;
+      if (vals.every((v) => v === 'met')) met += 1;
+    }
+  }
+  if (!total) return null;
+  return carried ? { met, total, inputs, carried } : { met, total, inputs };
+}
+
+// The scorecard of the newest finished round: the current file when its round is complete, otherwise the
+// newest complete history/test-results-round-N.md. A round in progress never shows a partial count.
+function lastScorecard(folder, current) {
+  const cur = current && current.fm;
+  if (cur && cur.round_status === 'complete') return scorecardOf(cur.results);
+  const hist = path.join(folder, 'history');
+  if (!isDir(hist)) return null;
+  let best = null;
+  for (const d of listDir(hist)) {
+    if (!d.isFile() || !/^test-results-round-\d+\.md$/.test(d.name)) continue;
+    try {
+      const doc = readDoc(path.join(hist, d.name));
+      const fm = doc && doc.fm;
+      if (fm && fm.round_status === 'complete' && num(fm.round) !== null && (!best || num(fm.round) > num(best.round))) best = fm;
+    } catch (e) {
+      if (!(e instanceof Unreadable)) throw e;
+    }
+  }
+  return best ? scorecardOf(best.results) : null;
 }
 
 // The last Ready round: by number among test-results.md and the finished rounds
@@ -853,7 +919,7 @@ function lineFor(r) {
       case 'ask': return `continue: ask which (N-F9): ${r.options.map((o) => o.workflow === 'analyze' ? 'the unfinished Analyze session' : `${o.workflow} (state ${o.state}, ${o.name})`).join(', ')}.`;
       case 'pick': return `continue: ${r.workflow}, state ${r.state} (${r.name}); ${r.state === 11 ? 'say N-T19' : `${r.owner}: "${START_PHRASES[r.owner]}"`}.`;
       case 'deconstruct-start-phrase': return `continue: no workflow folder yet, but backlog candidates; Deconstruct: "${START_PHRASES.Deconstruct}".`;
-      default: return `continue: nothing to continue yet; Analyze: "${START_PHRASES.Analyze}".`;
+      default: return 'continue: nothing to continue yet. Say N-F22 in its platform form as the whole message (N-F24 may come first, as its own paragraph, when the registry has no Workflow nodes), and stop.';
     }
   }
   const owner = r.owner ? `${r.owner}: "${START_PHRASES[r.owner]}"` : 'no owner';
@@ -898,4 +964,4 @@ function main(argv) {
 
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
 
-module.exports = { workflowState, continueState, parseYaml, STATE_NAMES };
+module.exports = { workflowState, continueState, parseYaml, scorecardOf, STATE_NAMES };
